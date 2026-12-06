@@ -98,8 +98,11 @@ class TransactionalProducer:
         if self._pending_commit_decision is not None:
             try:
                 self._end_transaction(commit=self._pending_commit_decision)
-            except BrokerError:
-                if self._pending_commit_decision is not None:
+            except BrokerError as exc:
+                if (
+                    self._pending_commit_decision is not None
+                    or exc.code.lower() != "transaction_aborted"
+                ):
                     raise
         if self._needs_reinitialization:
             self.init_producer_id()
@@ -232,12 +235,26 @@ class TransactionalProducer:
             resp = self._send(cmd)
             require_ok(resp, operation="end transaction")
         except BrokerError as exc:
-            if commit and exc.code.lower() == "transaction_aborted":
-                self._finish_known_decision()
+            code = exc.code.lower()
+            if (
+                isinstance(exc, ProducerFencedError)
+                or code == "transaction_not_found"
+                or (
+                    commit
+                    and (
+                        code in {"transaction_aborted", "offset_regression"}
+                        or (
+                            code == "transaction_commit_failed"
+                            and exc.fields.get("state", "").lower() == "open"
+                        )
+                    )
+                )
+            ):
+                self._allow_session_renewal()
             raise
-        self._finish_known_decision()
+        self._allow_session_renewal()
 
-    def _finish_known_decision(self) -> None:
+    def _allow_session_renewal(self) -> None:
         self._pending_commit_decision = None
         self._needs_reinitialization = True
 
@@ -258,8 +275,5 @@ class TransactionalProducer:
     def _send(self, cmd: str) -> str:
         resp = self._client.send_transaction_coordinator(self.transactional_id, cmd)
         if is_error_response(resp):
-            err = error_from_response(resp)
-            if isinstance(err, ProducerFencedError):
-                raise err
-            raise err
+            raise error_from_response(resp)
         return resp
