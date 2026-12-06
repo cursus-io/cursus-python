@@ -65,6 +65,13 @@ jobs:
         env:
           BROKER_REVISION: ${{ inputs.broker_revision }}
         run: '[[ "$BROKER_REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install 3.12
+      - name: Build and install SDK distributions
+        run: |
+          uv build --python 3.12
+          uv venv --python 3.12 .sdk-integration
+          uv pip install --python .sdk-integration/bin/python dist/*.whl python-snappy lz4 pytest pytest-asyncio jsonschema
       - name: Checkout Cursus Broker
         uses: actions/checkout@v7
         with:
@@ -78,13 +85,6 @@ jobs:
       - name: Start Cursus Broker
         working-directory: cursus-broker/test/e2e
         run: docker compose up --build --detach --wait
-      - uses: astral-sh/setup-uv@v7
-      - run: uv python install 3.12
-      - name: Build and install SDK distributions
-        run: |
-          uv build --python 3.12
-          uv venv --python 3.12 .sdk-integration
-          uv pip install --python .sdk-integration/bin/python dist/*.whl python-snappy lz4 pytest pytest-asyncio jsonschema
       - name: Run SDK integration tests from the installed wheel
         env:
           CURSUS_TEST_BROKER_ADDR: localhost:10000
