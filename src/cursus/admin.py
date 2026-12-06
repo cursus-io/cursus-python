@@ -24,6 +24,7 @@ class AdminConfig:
     tls_key_path: str | None = None
     principal: str | None = None
     auth_token: str | None = None
+    tls_ca_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class TopicDefinition:
     auth_policy: str
     read_acl: list[str] = field(default_factory=list)
     write_acl: list[str] = field(default_factory=list)
+    instance_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,7 @@ class DeleteTopicResult:
 @dataclass(frozen=True)
 class TruncateTopicOptions:
     expected_revision: int
+    expected_instance: str = ""
 
 
 @dataclass(frozen=True)
@@ -85,9 +88,12 @@ class TruncateTopicResult:
     leo: int
     hwm: int
     cleanup_pending: bool = False
+    instance_id: str = ""
+    replayed: bool = False
 
 
-_TOPIC_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_TOPIC_PATTERN = re.compile(r"^[A-Za-z0-9._=-]{1,249}$")
+_INSTANCE_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,64}")
 _TOKEN_PATTERN = re.compile(r"^[^\s,=]+$")
 
 
@@ -129,6 +135,7 @@ class AdminClient:
             max_retries=self.config.max_retries,
             backoff_ms=self.config.retry_backoff_ms,
             tls_cert_path=self.config.tls_cert_path,
+            tls_ca_path=self.config.tls_ca_path,
             tls_key_path=self.config.tls_key_path,
             compression_type=self.config.compression_type,
             principal=self.config.principal,
@@ -163,10 +170,19 @@ class AdminClient:
     def truncate_topic(self, topic: str, options: TruncateTopicOptions) -> TruncateTopicResult:
         if options.expected_revision <= 0:
             raise ValueError("expected_revision must be positive")
-        command = f"TRUNCATE topic={_topic(topic)} expected_revision={options.expected_revision}"
-        response = self._client.send_any(command, operation="truncate topic", retry_ambiguous=False)
+        bound = bool(options.expected_instance)
+        if bound and (
+            not _INSTANCE_PATTERN.fullmatch(options.expected_instance)
+            or options.expected_revision >= (1 << 64) - 1
+        ):
+            raise ValueError("invalid expected instance or revision")
+        operation = "TRUNCATE_INSTANCE" if bound else "TRUNCATE"
+        command = f"{operation} topic={_topic(topic)} expected_revision={options.expected_revision}"
+        if bound:
+            command += f" expected_instance={options.expected_instance}"
+        response = self._client.send_any(command, operation="truncate topic", retry_ambiguous=bound)
         fields = require_ok(response, operation="truncate topic")
-        return TruncateTopicResult(
+        result = TruncateTopicResult(
             topic=fields.get("topic", ""),
             truncated=_response_bool(fields, "truncated"),
             revision=int(fields["revision"]),
@@ -174,7 +190,20 @@ class AdminClient:
             leo=int(fields["leo"]),
             hwm=int(fields["hwm"]),
             cleanup_pending=_response_bool(fields, "cleanup_pending", default=False),
+            instance_id=fields.get("instance_id", ""),
+            replayed=_response_bool(fields, "replayed", default=False),
         )
+        if bound and (
+            result.topic != topic
+            or not result.truncated
+            or result.instance_id != options.expected_instance
+            or result.revision != options.expected_revision + 1
+            or result.lifecycle_epoch < 2
+            or result.leo != 0
+            or result.hwm != 0
+        ):
+            raise ValueError("truncate receipt does not match the requested reset")
+        return result
 
     def _apply_topic_patch(self, topic: str, patch: TopicDefinitionPatch) -> TopicDefinition:
         parts = ["CREATE", f"topic={_topic(topic)}"]
@@ -252,4 +281,5 @@ class AdminClient:
             auth_policy=fields["auth_policy"],
             read_acl=[value for value in fields.get("read_acl", "").split(",") if value],
             write_acl=[value for value in fields.get("write_acl", "").split(",") if value],
+            instance_id=fields.get("instance_id", ""),
         )

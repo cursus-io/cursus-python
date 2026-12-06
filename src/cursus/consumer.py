@@ -153,6 +153,7 @@ class Consumer:
                 conn = SyncConnection(
                     addr,
                     tls_cert_path=self._config.tls_cert_path,
+                    tls_ca_path=self._config.tls_ca_path,
                     tls_key_path=self._config.tls_key_path,
                     compression_type=self._config.compression_type,
                     principal=self._config.principal,
@@ -208,6 +209,7 @@ class Consumer:
             conn = SyncConnection(
                 addr,
                 tls_cert_path=self._config.tls_cert_path,
+                tls_ca_path=self._config.tls_ca_path,
                 tls_key_path=self._config.tls_key_path,
                 compression_type=self._config.compression_type,
                 principal=self._config.principal,
@@ -253,6 +255,7 @@ class Consumer:
             conn = SyncConnection(
                 addr,
                 tls_cert_path=self._config.tls_cert_path,
+                tls_ca_path=self._config.tls_ca_path,
                 tls_key_path=self._config.tls_key_path,
                 compression_type=self._config.compression_type,
                 principal=self._config.principal,

@@ -24,6 +24,7 @@ class BrokerCommandClient:
         compression_type: str = "none",
         principal: str | None = None,
         auth_token: str | None = None,
+        tls_ca_path: str | None = None,
     ) -> None:
         self._brokers = brokers or ["localhost:9000"]
         self._timeout_ms = timeout_ms
@@ -34,6 +35,7 @@ class BrokerCommandClient:
         self._max_attempts = max_retries + 1
         self._backoff_ms = max(0, backoff_ms)
         self._tls_cert_path = tls_cert_path
+        self._tls_ca_path = tls_ca_path
         self._tls_key_path = tls_key_path
         self._compression_type = compression_type
         self._principal = principal
@@ -94,6 +96,7 @@ class BrokerCommandClient:
             addr,
             timeout_ms=self._timeout_ms,
             tls_cert_path=self._tls_cert_path,
+            tls_ca_path=self._tls_ca_path,
             tls_key_path=self._tls_key_path,
             compression_type=self._compression_type,
             principal=self._principal,
@@ -118,14 +121,10 @@ class TransactionContext:
         self._producer = producer
 
     def __enter__(self) -> Any:
-        self._producer.begin_transaction()
-        return self._producer
+        return self._producer.__enter__()
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if exc_type is None:
-            self._producer.commit_transaction()
-        else:
-            self._producer.abort_transaction()
+        self._producer.__exit__(exc_type, exc, tb)
 
 
 RetryPredicate = Callable[[Exception], bool]

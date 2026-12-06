@@ -36,10 +36,12 @@ class AsyncConnection:
         compression_type: str = "none",
         principal: str | None = None,
         auth_token: str | None = None,
+        tls_ca_path: str | None = None,
     ) -> None:
         self._addr = addr
         self._timeout_s = timeout_ms / 1000.0
         self._tls_cert_path = tls_cert_path
+        self._tls_ca_path = tls_ca_path
         self._tls_key_path = tls_key_path
         if bool(tls_cert_path) != bool(tls_key_path):
             raise ValueError("tls_cert_path and tls_key_path must be configured together")
@@ -60,12 +62,14 @@ class AsyncConnection:
 
     async def connect(self) -> None:
         host, port_str = self._addr.rsplit(":", 1)
+        host = host.removeprefix("[").removesuffix("]")
         port = int(port_str)
         ssl_ctx: ssl.SSLContext | None = None
-        if self._tls_cert_path and self._tls_key_path:
-            ssl_ctx = ssl.create_default_context()
-            ssl_ctx.load_cert_chain(self._tls_cert_path, self._tls_key_path)
         try:
+            if self._tls_ca_path or self._tls_cert_path:
+                ssl_ctx = ssl.create_default_context(cafile=self._tls_ca_path)
+                if self._tls_cert_path and self._tls_key_path:
+                    ssl_ctx.load_cert_chain(self._tls_cert_path, self._tls_key_path)
             self._reader, self._writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port, ssl=ssl_ctx),
                 timeout=self._timeout_s,

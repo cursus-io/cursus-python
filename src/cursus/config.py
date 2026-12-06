@@ -35,6 +35,7 @@ class ProducerConfig:
     command_timeout_ms: int = 5000
     max_retries: int = 3
     max_backoff_ms: int = 10000
+    tls_ca_path: str | None = None
 
 
 @dataclass
@@ -65,3 +66,4 @@ class ConsumerConfig:
     metadata_refresh_interval_ms: int = 30000
     max_retries: int = 3
     max_backoff_ms: int = 10000
+    tls_ca_path: str | None = None

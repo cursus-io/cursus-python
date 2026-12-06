@@ -236,10 +236,24 @@ class CommandBuilder:
         return cmd
 
     @staticmethod
-    def read_stream(topic: str, key: str, from_version: int = 0) -> str:
+    def read_stream(
+        topic: str,
+        key: str,
+        from_version: int = 0,
+        *,
+        paged: bool = False,
+        through_version: int | None = None,
+        replay_identity: str = "",
+    ) -> str:
         cmd = f"READ_STREAM topic={topic} key={key}"
+        if paged:
+            cmd += " max_events=256 max_bytes=8388608"
         if from_version > 0:
             cmd += f" from_version={from_version}"
+        if through_version is not None:
+            cmd += f" through_version={through_version}"
+        if replay_identity:
+            cmd += f" replay_identity={replay_identity}"
         return cmd
 
     @staticmethod

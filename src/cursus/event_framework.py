@@ -152,19 +152,28 @@ class AggregateRepository(Generic[A]):
     def save(self, aggregate: A, events: list[EventEnvelope]) -> None:
         if aggregate is None:
             raise ValueError("aggregate is required")
-        if len(events) > 1:
-            raise ValueError("saving multiple events requires atomic batch append")
-        expected = aggregate.version
-        for event in events:
-            expected += 1
+        if not events:
+            return
+        current = aggregate.version
+        for expected, event in enumerate(events, current + 1):
             event.aggregate_type = event.aggregate_type or aggregate.type
             event.aggregate_id = event.aggregate_id or aggregate.id
             if event.aggregate_id != aggregate.id:
                 raise ValueError("event aggregate id does not match aggregate")
             event.aggregate_version = expected
-            result = self._store.append(aggregate.id, expected - 1, event.to_event())
-            if result.version != expected:
-                raise ValueError(f"append returned version {result.version}, expected {expected}")
+        if len(events) == 1:
+            append_expected = getattr(self._store, "append_expected", self._store.append)
+            result = append_expected(aggregate.id, current, events[0].to_event())
+            if result.version != current + 1:
+                raise ValueError(
+                    f"append returned version {result.version}, expected {current + 1}"
+                )
+        else:
+            append_batch = getattr(self._store, "append_batch", None)
+            if append_batch is None:
+                raise ValueError("saving multiple events requires atomic batch append")
+            append_batch(aggregate.id, current, [event.to_event() for event in events])
+        for event in events:
             aggregate.apply(event)
 
 

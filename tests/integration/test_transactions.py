@@ -50,5 +50,20 @@ def test_transaction_abort_not_visible_to_read_committed(broker_addr):
     tx.publish(topic, "aborted", partition=0)
     tx.abort_transaction()
 
-    offsets = OffsetClient([broker_addr]).list_offsets(topic, 0)
-    assert offsets[0].latest >= offsets[0].earliest
+    with tx:
+        tx.publish(topic, "committed-after-abort", partition=0)
+
+    consumer = Consumer(
+        ConsumerConfig(
+            brokers=[broker_addr],
+            topic=topic,
+            group_id=f"group-{uuid.uuid4().hex[:8]}",
+            mode=ConsumerMode.POLLING,
+            isolation_level=IsolationLevel.READ_COMMITTED,
+            enable_auto_commit=False,
+        )
+    )
+    try:
+        assert next(iter(consumer)).payload == "committed-after-abort"
+    finally:
+        consumer.close()

@@ -4,12 +4,13 @@ from types import TracebackType
 
 from typing_extensions import Self
 
+from cursus._stream_replay import StreamReplay, decode_stream_envelope
 from cursus.connection.async_conn import AsyncConnection
 from cursus.errors import ConnectionError
 from cursus.protocol.command import CommandBuilder
-from cursus.protocol.decoder import decode_batch, decode_snapshot_response, decode_version_response
+from cursus.protocol.decoder import decode_snapshot_response, decode_version_response
 from cursus.protocol.encoder import encode_message
-from cursus.types import AppendResult, Event, Snapshot, StreamData, StreamEvent
+from cursus.types import AppendResult, Event, Snapshot, StreamData
 
 
 class AsyncEventStore:
@@ -24,12 +25,14 @@ class AsyncEventStore:
         tls_key_path: str | None = None,
         principal: str | None = None,
         auth_token: str | None = None,
+        tls_ca_path: str | None = None,
     ) -> None:
         self._addr = addr
         self._topic = topic
         self._producer_id = producer_id
         self._compression_type = compression_type
         self._tls_cert_path = tls_cert_path
+        self._tls_ca_path = tls_ca_path
         self._tls_key_path = tls_key_path
         self._principal = principal
         self._auth_token = auth_token
@@ -42,6 +45,7 @@ class AsyncEventStore:
         conn = AsyncConnection(
             self._addr,
             tls_cert_path=self._tls_cert_path,
+            tls_ca_path=self._tls_ca_path,
             tls_key_path=self._tls_key_path,
             compression_type=self._compression_type,
             principal=self._principal,
@@ -99,6 +103,12 @@ class AsyncEventStore:
         except ValueError as exc:
             raise ConnectionError(f"broker: {resp}") from exc
 
+    async def append_expected(self, key: str, current_version: int, event: Event) -> AppendResult:
+        """Append with the aggregate version before the event."""
+        if current_version < 0:
+            raise ValueError("current_version must be nonnegative")
+        return await self.append(key, current_version + 1, event)
+
     def _parse_append_response(self, resp: str) -> AppendResult:
         if not resp.startswith("OK"):
             raise ValueError(f"unexpected append response: {resp}")
@@ -118,43 +128,25 @@ class AsyncEventStore:
 
     async def read_stream(self, key: str, from_version: int = 0) -> StreamData:
         async with self._request_lock:
-            return await self._read_stream_locked(key, from_version)
+            try:
+                return await self._read_stream_locked(key, from_version, paged=True)
+            except ConnectionError as exc:
+                if "event_exceeds_page_budget" not in str(exc):
+                    raise
+                return await self._read_stream_locked(key, from_version, paged=False)
 
-    async def _read_stream_locked(self, key: str, from_version: int) -> StreamData:
-        cmd = CommandBuilder.read_stream(self._topic, key, from_version=from_version)
+    async def _read_stream_locked(self, key: str, from_version: int, *, paged: bool) -> StreamData:
+        replay = StreamReplay(self._topic, key, from_version, paged=paged)
         conn = await self._get_conn()
         try:
-            await conn.write_frame(encode_message("", cmd))
-            env_data = await conn.read_frame()
-            envelope = json.loads(env_data)
-            status = envelope.get("status")
-            if status == "ERROR":
-                raise ConnectionError(f"broker: {envelope.get('error', 'read stream failed')}")
-            if status != "OK":
-                raise ConnectionError(f"unexpected read stream status: {status}")
-
-            snapshot: Snapshot | None = None
-            if envelope.get("snapshot"):
-                snap = envelope["snapshot"]
-                snapshot = Snapshot(version=snap["version"], payload=snap["payload"])
-
-            batch_data = await conn.read_frame()
-            events: list[StreamEvent] = []
-            if len(batch_data) > 0:
-                messages, _, _ = decode_batch(batch_data)
-                for m in messages:
-                    events.append(
-                        StreamEvent(
-                            version=m.aggregate_version,
-                            offset=m.offset,
-                            type=m.event_type,
-                            schema_version=m.schema_version,
-                            payload=m.payload,
-                            metadata=m.metadata,
-                        )
-                    )
-            return StreamData(snapshot=snapshot, events=events)
-        except Exception:
+            for _ in range(1_000_000):
+                await conn.write_frame(encode_message("", replay.command()))
+                envelope = decode_stream_envelope(await conn.read_frame())
+                result = replay.add_page(envelope, await conn.read_frame())
+                if result is not None:
+                    return result
+            raise ConnectionError("stream page limit exceeded")
+        except (Exception, asyncio.CancelledError):
             await self._reset_conn()
             raise
 

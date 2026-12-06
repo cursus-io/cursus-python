@@ -135,7 +135,7 @@ def test_full_record_batch_bytes_and_fields_match_go_fixture() -> None:
     message = Message(
         offset=7,
         seq_num=9,
-        payload="  opaque\x00한글\tpayload  ",
+        payload="  opaque\x00café\tpayload  ",
         key="aggregate-7",
         producer_id="producer-1",
         epoch=-2,
@@ -159,3 +159,7 @@ def test_full_record_batch_bytes_and_fields_match_go_fixture() -> None:
     decoded, topic, partition = decode_batch(encoded)
     assert (topic, partition) == ("events", 2)
     assert decoded == [message]
+    message.event_id = "event-17"
+    message.payload_digest = "sha256-digest"
+    with_identity, _, _ = decode_batch(encode_batch("events", 2, "all", True, [message]))
+    assert with_identity == [message]

@@ -1,15 +1,18 @@
 import json
 import threading
 import time
+from uuid import uuid4
 
 from typing_extensions import Self
 
+from cursus._stream_replay import StreamReplay, decode_stream_envelope
 from cursus.connection.sync_conn import SyncConnection
 from cursus.errors import ConnectionError
 from cursus.protocol.command import CommandBuilder
-from cursus.protocol.decoder import decode_batch, decode_snapshot_response, decode_version_response
+from cursus.protocol.decoder import decode_snapshot_response, decode_version_response
 from cursus.protocol.encoder import encode_message
-from cursus.types import AppendResult, Event, Snapshot, StreamData, StreamEvent
+from cursus.transaction import TransactionalProducer
+from cursus.types import AppendResult, Event, Snapshot, StreamData
 
 
 class EventStore:
@@ -24,6 +27,7 @@ class EventStore:
         tls_key_path: str | None = None,
         principal: str | None = None,
         auth_token: str | None = None,
+        tls_ca_path: str | None = None,
     ) -> None:
         self._addrs = [addr] if isinstance(addr, str) else list(addr)
         if not self._addrs:
@@ -33,6 +37,7 @@ class EventStore:
         self._producer_id = producer_id
         self._compression_type = compression_type
         self._tls_cert_path = tls_cert_path
+        self._tls_ca_path = tls_ca_path
         self._tls_key_path = tls_key_path
         self._principal = principal
         self._auth_token = auth_token
@@ -45,6 +50,7 @@ class EventStore:
         conn = SyncConnection(
             self._addr,
             tls_cert_path=self._tls_cert_path,
+            tls_ca_path=self._tls_ca_path,
             tls_key_path=self._tls_key_path,
             compression_type=self._compression_type,
             principal=self._principal,
@@ -161,7 +167,40 @@ class EventStore:
             raise ValueError("event aggregate version does not match expected version")
         envelope.aggregate_id = envelope.aggregate_id or key
         envelope.aggregate_version = envelope.aggregate_version or expected_version + 1
-        return self.append(key, expected_version, envelope.to_event())
+        return self.append_expected(key, expected_version, envelope.to_event())
+
+    def append_expected(self, key: str, current_version: int, event: Event) -> AppendResult:
+        """Append with the aggregate version before the event."""
+        if current_version < 0:
+            raise ValueError("current_version must be nonnegative")
+        return self.append(key, current_version + 1, event)
+
+    def append_batch(self, key: str, current_version: int, events: list[Event]) -> None:
+        """Append consecutive versions to one aggregate with a single commit."""
+        if current_version < 0 or current_version + len(events) > (1 << 64) - 1:
+            raise ValueError("stream version out of range")
+        if not events:
+            return
+        with TransactionalProducer(
+            f"stream-batch-{uuid4()}",
+            self._addrs,
+            principal=self._principal,
+            auth_token=self._auth_token,
+            tls_cert_path=self._tls_cert_path,
+            tls_ca_path=self._tls_ca_path,
+            tls_key_path=self._tls_key_path,
+            compression_type=self._compression_type,
+        ) as producer:
+            for version, event in enumerate(events, current_version + 1):
+                producer.append_stream(
+                    self._topic,
+                    key,
+                    version,
+                    event.payload,
+                    event_type=event.type,
+                    schema_version=event.schema_version,
+                    metadata=event.metadata,
+                )
 
     def read_envelopes(self, key: str) -> list[object]:
         from cursus.event_framework import EventEnvelope
@@ -190,11 +229,15 @@ class EventStore:
             return self._read_stream_locked(key, from_version)
 
     def _read_stream_locked(self, key: str, from_version: int) -> StreamData:
-        cmd = CommandBuilder.read_stream(self._topic, key, from_version=from_version)
         last_error = ""
         for attempt in range(7):
             try:
-                return self._read_stream_once(cmd)
+                try:
+                    return self._read_stream_once(key, from_version, paged=True)
+                except ConnectionError as exc:
+                    if "event_exceeds_page_budget" not in str(exc):
+                        raise
+                    return self._read_stream_once(key, from_version, paged=False)
             except ConnectionError as exc:
                 message = str(exc)
                 last_error = message
@@ -209,45 +252,17 @@ class EventStore:
                 raise
         raise ConnectionError(last_error or "read stream failed")
 
-    def _read_stream_once(self, cmd: str) -> StreamData:
+    def _read_stream_once(self, key: str, from_version: int, *, paged: bool) -> StreamData:
+        replay = StreamReplay(self._topic, key, from_version, paged=paged)
         conn = self._get_conn()
         try:
-            conn.write_frame(encode_message("", cmd))
-            env_data = conn.read_frame()
-            try:
-                envelope = json.loads(env_data)
-            except json.JSONDecodeError as exc:
-                text = env_data.decode(errors="replace")
-                raise ConnectionError(f"broker: {text}") from exc
-
-            status = envelope.get("status")
-            if status == "ERROR":
-                raise ConnectionError(f"broker: {envelope.get('error', 'read stream failed')}")
-            if status != "OK":
-                raise ConnectionError(f"unexpected read stream status: {status}")
-
-            snapshot: Snapshot | None = None
-            if envelope.get("snapshot"):
-                snap = envelope["snapshot"]
-                snapshot = Snapshot(version=snap["version"], payload=snap["payload"])
-
-            batch_data = conn.read_frame()
-            events: list[StreamEvent] = []
-            if len(batch_data) > 0:
-                messages, _, _ = decode_batch(batch_data)
-                for m in messages:
-                    events.append(
-                        StreamEvent(
-                            version=m.aggregate_version,
-                            offset=m.offset,
-                            type=m.event_type,
-                            schema_version=m.schema_version,
-                            payload=m.payload,
-                            metadata=m.metadata,
-                        )
-                    )
-
-            return StreamData(snapshot=snapshot, events=events)
+            for _ in range(1_000_000):
+                conn.write_frame(encode_message("", replay.command()))
+                envelope = decode_stream_envelope(conn.read_frame())
+                result = replay.add_page(envelope, conn.read_frame())
+                if result is not None:
+                    return result
+            raise ConnectionError("stream page limit exceeded")
         except Exception:
             self._reset_conn()
             raise

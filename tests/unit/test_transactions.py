@@ -1,7 +1,7 @@
 import pytest
 
 from cursus.broker_client import BrokerCommandClient
-from cursus.errors import AuthorizationDeniedError, ProducerFencedError
+from cursus.errors import AuthorizationDeniedError, ConnectionError, ProducerFencedError
 from cursus.offsets import OffsetClient
 from cursus.transaction import TransactionalProducer
 
@@ -129,6 +129,47 @@ def test_transaction_context_aborts_on_exception():
     with pytest.raises(RuntimeError):
         with producer.transaction():
             raise RuntimeError("handler failed")
+
+
+def test_failed_abort_preserves_transaction_body_error(monkeypatch, caplog):
+    producer = TransactionalProducer("tx-1", ["bootstrap:9000"])
+    original = RuntimeError("handler failed")
+    monkeypatch.setattr(producer, "begin_transaction", lambda: None)
+
+    def abort():
+        raise ConnectionError("abort acknowledgement lost")
+
+    monkeypatch.setattr(producer, "abort_transaction", abort)
+    with pytest.raises(RuntimeError) as err, producer.transaction():
+        raise original
+    assert err.value is original
+    assert "abort acknowledgement lost" in caplog.text
+
+
+@pytest.mark.parametrize("wrapper", [False, True])
+def test_transaction_context_retries_the_same_commit_after_response_loss(monkeypatch, wrapper):
+    producer = TransactionalProducer("tx-1", ["bootstrap:9000"])
+    producer.producer_id = "p1"
+    producer.epoch = 2
+    commands = []
+
+    def send(cmd):
+        commands.append(cmd)
+        if len(commands) == 2:
+            raise ConnectionError("commit response lost")
+        return "OK"
+
+    monkeypatch.setattr(producer, "_send", send)
+    with producer.transaction() if wrapper else producer:
+        pass
+
+    assert (
+        commands[1:]
+        == [
+            "END_TXN transactional_id=tx-1 producerId=p1 epoch=2 result=commit",
+        ]
+        * 2
+    )
 
 
 def test_transaction_fencing_and_authorization_errors_are_typed():

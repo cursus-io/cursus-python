@@ -6,7 +6,8 @@ Python client library for the [Cursus](https://github.com/cursus-io/cursus) mess
 
 - **Producer** — Partition batching, compression, idempotent writes
 - **Consumer** — Polling and streaming modes, consumer groups with rebalance handling
-- **EventStore** — Event sourcing with optimistic concurrency, snapshots`r`n- **Transactions** — Broker-managed staged records plus consumed offsets
+- **EventStore** — Event sourcing with optimistic concurrency and snapshots
+- **Transactions** — Broker-managed staged records plus consumed offsets
 - **Sync + Async** — Both `Producer` and `AsyncProducer` (and Consumer, EventStore)
 
 ## Requirements

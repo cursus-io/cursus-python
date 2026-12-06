@@ -19,6 +19,7 @@ class OffsetClient:
         tls_cert_path: str | None = None,
         tls_key_path: str | None = None,
         compression_type: str = "none",
+        tls_ca_path: str | None = None,
     ) -> None:
         self._principal = principal
         self._auth_token = auth_token
@@ -28,6 +29,7 @@ class OffsetClient:
             max_retries=max_retries,
             backoff_ms=backoff_ms,
             tls_cert_path=tls_cert_path,
+            tls_ca_path=tls_ca_path,
             tls_key_path=tls_key_path,
             compression_type=compression_type,
             principal=principal,

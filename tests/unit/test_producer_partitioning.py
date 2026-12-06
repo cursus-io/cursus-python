@@ -267,3 +267,47 @@ def test_async_producer_flush_surfaces_background_failure():
             await producer.flush()
 
     asyncio.run(scenario())
+
+
+def test_async_producer_retries_the_same_batch_and_reports_the_final_error(monkeypatch):
+    from cursus.async_producer import AsyncProducer
+    from cursus.config import ProducerConfig
+
+    class Connection:
+        async def close(self):
+            pass
+
+    async def scenario() -> None:
+        producer = AsyncProducer(
+            ProducerConfig(
+                topic="t",
+                partitions=1,
+                idempotent=True,
+                max_retries=2,
+                max_backoff_ms=0,
+            )
+        )
+        attempts = []
+        failure = BrokerError("not_leader", retryable=True)
+
+        async def fetch_metadata():
+            pass
+
+        async def connect(partition):
+            return Connection()
+
+        async def send_batch(connection, partition, batch):
+            attempts.append([(message.epoch, message.seq_num) for message in batch])
+            raise failure
+
+        monkeypatch.setattr(producer, "_fetch_metadata", fetch_metadata)
+        monkeypatch.setattr(producer, "_connect_partition", connect)
+        monkeypatch.setattr(producer, "_send_batch", send_batch)
+        with pytest.raises(BrokerError) as reported:
+            async with producer:
+                assert await producer.send("value") == 1
+                await producer.flush()
+        assert reported.value is failure
+        assert attempts == [[(producer._producer_epoch, 1)]] * 3
+
+    asyncio.run(scenario())
