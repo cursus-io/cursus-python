@@ -1,7 +1,13 @@
 import pytest
 
 from cursus.broker_client import BrokerCommandClient
-from cursus.errors import AuthorizationDeniedError, ConnectionError, ProducerFencedError
+from cursus.errors import (
+    AuthorizationDeniedError,
+    BrokerError,
+    ConnectionError,
+    CursusError,
+    ProducerFencedError,
+)
 from cursus.offsets import OffsetClient
 from cursus.transaction import TransactionalProducer
 
@@ -199,3 +205,135 @@ def test_transaction_fencing_and_authorization_errors_are_typed():
     offsets._client = client
     with pytest.raises(AuthorizationDeniedError):
         offsets.list_offsets("orders")
+
+
+@pytest.mark.parametrize(
+    ("lost_request", "replayed_decision"),
+    [
+        ("BEGIN_TXN", "abort"),
+        ("END_TXN", "commit"),
+    ],
+)
+def test_reuse_resolves_pending_decision_before_reinitialization(
+    monkeypatch, lost_request, replayed_decision
+):
+    producer = TransactionalProducer("tx-1", ["bootstrap:9000"])
+    commands = []
+    lost = False
+    epoch = 0
+
+    def send(command):
+        nonlocal lost, epoch
+        commands.append(command)
+        if not lost and command.startswith(lost_request):
+            lost = True
+            raise ConnectionError("acknowledgement lost")
+        if command.startswith("INIT_PRODUCER_ID"):
+            epoch += 1
+            return f"OK transactional_id=tx-1 producerId=p1 epoch={epoch}"
+        return "OK"
+
+    monkeypatch.setattr(producer, "_send", send)
+    with pytest.raises(ConnectionError, match="acknowledgement lost"):
+        producer.begin_transaction()
+        producer.commit_transaction()
+    with pytest.raises(CursusError, match="unresolved"):
+        producer.init_producer_id()
+    if replayed_decision == "commit":
+        with pytest.raises(CursusError, match="unresolved"):
+            producer.abort_transaction()
+
+    producer.begin_transaction()
+    init = "INIT_PRODUCER_ID transactional_id=tx-1"
+    begin = "BEGIN_TXN transactional_id=tx-1 producerId=p1 epoch="
+    end = f"END_TXN transactional_id=tx-1 producerId=p1 epoch=1 result={replayed_decision}"
+    expected = [init, begin + "1", end]
+    if replayed_decision == "commit":
+        expected.append(end)
+    assert commands == [*expected, init, begin + "2"]
+
+
+INIT = "INIT_PRODUCER_ID transactional_id=tx-1"
+BEGIN_ONE = "BEGIN_TXN transactional_id=tx-1 producerId=p1 epoch=1"
+BEGIN_TWO = "BEGIN_TXN transactional_id=tx-1 producerId=p1 epoch=2"
+COMMIT_ONE = "END_TXN transactional_id=tx-1 producerId=p1 epoch=1 result=commit"
+ABORT_ONE = "END_TXN transactional_id=tx-1 producerId=p1 epoch=1 result=abort"
+
+
+def producer_with_commit_failures(monkeypatch, *failures):
+    producer = TransactionalProducer("tx-1", ["bootstrap:9000"])
+    responses = iter(failures)
+    commands = []
+
+    def send(transactional_id, command):
+        assert transactional_id == "tx-1"
+        commands.append(command)
+        if command == INIT:
+            return f"OK transactional_id=tx-1 producerId=p1 epoch={commands.count(INIT)}"
+        if command == COMMIT_ONE:
+            response = next(responses, "OK")
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return "OK"
+
+    monkeypatch.setattr(producer._client, "send_transaction_coordinator", send)
+    return producer, commands
+
+
+@pytest.mark.parametrize(
+    "response",
+    ["ERROR: offset_regression", "ERROR: transaction_commit_failed state=open"],
+)
+def test_abort_original_epoch_after_commit_is_rejected_while_open(monkeypatch, response):
+    producer, commands = producer_with_commit_failures(monkeypatch, response)
+    producer.begin_transaction()
+    with pytest.raises(BrokerError) as failure:
+        producer.commit_transaction()
+    assert failure.value.response == response
+
+    producer.abort_transaction()
+    producer.begin_transaction()
+    assert commands == [INIT, BEGIN_ONE, COMMIT_ONE, ABORT_ONE, INIT, BEGIN_TWO]
+
+
+@pytest.mark.parametrize(
+    ("response", "error_type"),
+    [
+        ("ERROR: producer_fenced current_epoch=2", ProducerFencedError),
+        ("ERROR: transaction_not_found", BrokerError),
+    ],
+)
+def test_session_loss_during_replay_allows_explicit_reinitialization(
+    monkeypatch, response, error_type
+):
+    producer, commands = producer_with_commit_failures(
+        monkeypatch, ConnectionError("acknowledgement lost"), response
+    )
+    producer.begin_transaction()
+    with pytest.raises(ConnectionError, match="acknowledgement lost"):
+        producer.commit_transaction()
+    with pytest.raises(error_type) as failure:
+        producer.begin_transaction()
+    assert failure.value.response == response
+    assert commands == [INIT, BEGIN_ONE, COMMIT_ONE, COMMIT_ONE]
+
+    producer.init_producer_id()
+    producer.begin_transaction()
+    assert commands == [INIT, BEGIN_ONE, COMMIT_ONE, COMMIT_ONE, INIT, BEGIN_TWO]
+
+
+def test_retries_commit_on_original_epoch_after_error_while_committing(monkeypatch):
+    producer, commands = producer_with_commit_failures(
+        monkeypatch, "ERROR: transaction_commit_failed state=committing"
+    )
+    producer.begin_transaction()
+    with pytest.raises(BrokerError, match="transaction_commit_failed"):
+        producer.commit_transaction()
+    with pytest.raises(CursusError, match="unresolved"):
+        producer.abort_transaction()
+    with pytest.raises(CursusError, match="unresolved"):
+        producer.init_producer_id()
+
+    producer.begin_transaction()
+    assert commands == [INIT, BEGIN_ONE, COMMIT_ONE, COMMIT_ONE, INIT, BEGIN_TWO]
