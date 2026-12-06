@@ -6,7 +6,7 @@ from cursus.types import Message
 MAX_MESSAGE_SIZE = MAX_FRAME_PAYLOAD
 
 _BATCH_FLAG_IDEMPOTENT = 1
-_RECORD_VERSION = 2
+_RECORD_VERSION = 3
 
 _RECORD_TIMESTAMP = 1 << 0
 _RECORD_PRODUCER = 1 << 1
@@ -23,6 +23,8 @@ _RECORD_CONTROL_BATCH_VERSION = 1 << 11
 _RECORD_CONTROL_COORDINATOR_EPOCH = 1 << 12
 _RECORD_CONTROL_KEY = 1 << 13
 _RECORD_CONTROL_VALUE = 1 << 14
+_RECORD_EVENT_ID = 1 << 15
+_RECORD_PAYLOAD_DIGEST = 1 << 16
 
 
 def _bytes(value: bytes) -> bytes:
@@ -70,6 +72,10 @@ def _record_presence(message: Message) -> int:
         result |= _RECORD_CONTROL_KEY
     if message.control_batch_value is not None:
         result |= _RECORD_CONTROL_VALUE
+    if message.event_id:
+        result |= _RECORD_EVENT_ID
+    if message.payload_digest:
+        result |= _RECORD_PAYLOAD_DIGEST
     return result
 
 
@@ -110,6 +116,10 @@ def _encode_record(topic: str, partition: int, message: Message) -> bytes:
         data += _bytes(message.control_batch_key or b"")
     if presence & _RECORD_CONTROL_VALUE:
         data += _bytes(message.control_batch_value or b"")
+    if presence & _RECORD_EVENT_ID:
+        data += _string(message.event_id)
+    if presence & _RECORD_PAYLOAD_DIGEST:
+        data += _string(message.payload_digest)
     return bytes(data)
 
 

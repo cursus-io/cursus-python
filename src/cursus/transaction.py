@@ -1,7 +1,9 @@
+import logging
+
 from typing_extensions import Self
 
 from cursus.broker_client import BrokerCommandClient, TransactionContext
-from cursus.errors import ProducerFencedError
+from cursus.errors import ConnectionError, CursusError, ProducerFencedError
 from cursus.protocol.command import CommandBuilder
 from cursus.protocol.decoder import (
     decode_producer_session,
@@ -11,6 +13,8 @@ from cursus.protocol.decoder import (
     require_ok,
 )
 from cursus.types import ProducerSession, TransactionStatus
+
+logger = logging.getLogger(__name__)
 
 
 class TransactionalProducer:
@@ -29,12 +33,14 @@ class TransactionalProducer:
         tls_cert_path: str | None = None,
         tls_key_path: str | None = None,
         compression_type: str = "none",
+        tls_ca_path: str | None = None,
     ) -> None:
         if not transactional_id:
             raise ValueError("transactional_id is required")
         self.transactional_id = transactional_id
         self.producer_id = ""
         self.epoch = 0
+        self._needs_reinitialization = False
         # The broker fences idempotent sequences per topic-partition. A
         # broker-native Saga writes state, commands, and history to separate
         # topics, so a global counter would make a later topic start at 2.
@@ -47,6 +53,7 @@ class TransactionalProducer:
             max_retries=max_retries,
             backoff_ms=backoff_ms,
             tls_cert_path=tls_cert_path,
+            tls_ca_path=tls_ca_path,
             tls_key_path=tls_key_path,
             compression_type=compression_type,
             principal=principal,
@@ -65,19 +72,14 @@ class TransactionalProducer:
         if exc_type is None:
             try:
                 self.commit_transaction()
-            except Exception:
-                # A failed commit may have left an OPEN transaction and its
-                # stream reservations behind.  Abort only after a fresh
-                # status read proves that outcome; an unavailable status must
-                # remain retryable rather than being guessed as an abort.
-                try:
-                    if self.status().state == "open":
-                        self.abort_transaction()
-                except Exception:
-                    pass
-                raise
+            except ConnectionError:
+                # The first commit can still be in flight. Retry the same decision and epoch.
+                self.commit_transaction()
         else:
-            self.abort_transaction()
+            try:
+                self.abort_transaction()
+            except CursusError:
+                logger.warning("Transaction abort failed while handling an error", exc_info=True)
 
     def init_producer_id(self) -> ProducerSession:
         """Initialize or refresh the broker-owned producer ID and epoch."""
@@ -85,12 +87,16 @@ class TransactionalProducer:
         session = decode_producer_session(resp)
         self.producer_id = session.producer_id
         self.epoch = session.epoch
+        self._needs_reinitialization = False
         self._seq_num_by_topic.clear()
         return session
 
     def begin_transaction(self) -> None:
         """Start a transaction, initializing producer identity if needed."""
-        self._ensure_session()
+        if self._needs_reinitialization:
+            self.init_producer_id()
+        else:
+            self._ensure_session()
         resp = self._send(
             CommandBuilder.begin_txn(self.transactional_id, self.producer_id, self.epoch)
         )
@@ -206,6 +212,7 @@ class TransactionalProducer:
         )
         resp = self._send(cmd)
         require_ok(resp, operation="end transaction")
+        self._needs_reinitialization = True
 
     def _ensure_session(self) -> None:
         if not self.producer_id:

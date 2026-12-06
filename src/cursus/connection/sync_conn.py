@@ -35,10 +35,12 @@ class SyncConnection:
         compression_type: str = "none",
         principal: str | None = None,
         auth_token: str | None = None,
+        tls_ca_path: str | None = None,
     ) -> None:
         self._addr = addr
         self._timeout_s = timeout_ms / 1000.0
         self._tls_cert_path = tls_cert_path
+        self._tls_ca_path = tls_ca_path
         self._tls_key_path = tls_key_path
         if bool(tls_cert_path) != bool(tls_key_path):
             raise ValueError("tls_cert_path and tls_key_path must be configured together")
@@ -58,21 +60,20 @@ class SyncConnection:
 
     def connect(self) -> None:
         host, port_str = self._addr.rsplit(":", 1)
+        host = host.removeprefix("[").removesuffix("]")
         port = int(port_str)
         try:
-            sock = socket.create_connection((host, port), timeout=self._timeout_s)
-        except OSError as exc:
-            raise ConnectionError(f"failed to connect to {self._addr}: {exc}") from exc
-
-        if self._tls_cert_path and self._tls_key_path:
-            ctx = ssl.create_default_context()
-            ctx.load_cert_chain(self._tls_cert_path, self._tls_key_path)
-            sock = ctx.wrap_socket(sock, server_hostname=host)
-
-        self._sock = sock
-        try:
+            self._sock = socket.create_connection((host, port), timeout=self._timeout_s)
+            if self._tls_ca_path or self._tls_cert_path:
+                ctx = ssl.create_default_context(cafile=self._tls_ca_path)
+                if self._tls_cert_path and self._tls_key_path:
+                    ctx.load_cert_chain(self._tls_cert_path, self._tls_key_path)
+                self._sock = ctx.wrap_socket(self._sock, server_hostname=host)
             self._handshake()
             self._authenticate()
+        except OSError as exc:
+            self.close()
+            raise ConnectionError(f"failed to connect to {self._addr}: {exc}") from exc
         except Exception:
             self.close()
             raise

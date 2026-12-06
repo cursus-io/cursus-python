@@ -8,6 +8,7 @@ It intentionally has no dependency on PostgreSQL, MySQL, or a service outbox.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -42,6 +43,11 @@ def _stamp(value: datetime) -> str:
 
 
 def _parse_stamp(value: str) -> datetime:
+    value = re.sub(
+        r"\.(\d+)(?=Z|[+-]\d\d:\d\d$)",
+        lambda match: "." + match[1][:6].ljust(6, "0"),
+        value,
+    )
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
@@ -121,12 +127,12 @@ class BrokerSagaStateRecord:
     state: SagaState
     processed_event_ids: list[str] = field(default_factory=list)
     recorded_at: datetime = field(default_factory=_utcnow)
-    schema_version: int = 1
+    schema_version: int = 2
 
     def to_json(self) -> str:
         return json.dumps(
             {
-                "schema_version": self.schema_version,
+                "schema_version": 2,
                 "saga_type": self.saga_type,
                 "saga_id": self.saga_id,
                 "run_id": self.run_id,
@@ -140,7 +146,7 @@ class BrokerSagaStateRecord:
     @classmethod
     def from_json(cls, raw: str) -> BrokerSagaStateRecord:
         value = json.loads(raw)
-        if value.get("schema_version") != 1:
+        if value.get("schema_version") not in (1, 2):
             raise ValueError("unsupported broker saga state schema")
         return cls(
             saga_type=value["saga_type"],
@@ -360,10 +366,11 @@ class BrokerSagaRuntime:
         acknowledge: bool,
     ) -> None:
         producer = self._producer_factory(self._transaction_id(input, "apply"))
+        key = self.stream_key(record.saga_id, record.run_id)
         with producer:
             producer.append_stream(
                 self.config.topics.state,
-                self.stream_key(record.saga_id, record.run_id),
+                key,
                 expected_version,
                 record.to_json(),
                 event_type="saga.state.transitioned",
@@ -382,12 +389,10 @@ class BrokerSagaRuntime:
                         command.causation_id,
                         command.payload,
                     ).to_json(),
-                    key=command.command_id,
+                    key=key,
                 )
             for event in history:
-                producer.publish(
-                    self.config.topics.history, event.to_json(), key=event.history_event_id
-                )
+                producer.publish(self.config.topics.history, event.to_json(), key=key)
             if acknowledge:
                 producer.send_offsets_to_transaction(
                     input.topic,
@@ -424,18 +429,17 @@ class BrokerSagaRuntime:
         history: list[SagaHistoryEvent],
     ) -> None:
         producer = self._producer_factory(self._transaction_id(input, "failure"))
+        key = self.stream_key(record.saga_id, record.run_id)
         with producer:
             producer.append_stream(
                 self.config.topics.state,
-                self.stream_key(record.saga_id, record.run_id),
+                key,
                 expected_version,
                 record.to_json(),
                 event_type="saga.state.failed",
             )
             for event in history:
-                producer.publish(
-                    self.config.topics.history, event.to_json(), key=event.history_event_id
-                )
+                producer.publish(self.config.topics.history, event.to_json(), key=key)
 
     def _transaction_id(self, input: BrokerSagaInput, phase: str) -> str:
         return "saga-" + _id(
@@ -493,9 +497,59 @@ def _state_to_dict(state: SagaState) -> dict[str, Any]:
 
 
 def _state_from_dict(value: dict[str, Any]) -> SagaState:
+    if "ID" in value:
+        names = {
+            "ID": "saga_id",
+            "Type": "saga_type",
+            "AssociationKey": "association_key",
+            "CorrelationID": "correlation_id",
+            "Status": "status",
+            "Step": "step_id",
+            "Data": "data",
+            "RetryCount": "retry_count",
+            "LastError": "last_error",
+            "RunID": "run_id",
+            "NextSequence": "next_sequence",
+            "Outcome": "outcome",
+            "UpdatedAt": "updated_at",
+            "Effects": "effects",
+            "Deadlines": "deadlines",
+        }
+        value = {new: value[previous] for previous, new in names.items() if previous in value}
+        if isinstance(value.get("data"), str):
+            data = value["data"]
+            if not data:
+                value["data"] = {}
+            elif data.lstrip().startswith("{"):
+                value["data"] = json.loads(data)
+        effect_names = {
+            "ID": "effect_id",
+            "Step": "step_id",
+            "Status": "status",
+            "CommandID": "command_id",
+            "Published": "published",
+            "Attempts": "attempts",
+            "LastError": "last_error",
+            "UpdatedAt": "updated_at",
+        }
+        value["effects"] = {
+            key: {new: item[previous] for previous, new in effect_names.items() if previous in item}
+            for key, item in (value.get("effects") or {}).items()
+        }
+    if value.get("deadlines"):
+        raise ValueError("this Saga run requires a worker with durable deadline support")
+    if not isinstance(value.get("data", {}), dict):
+        raise ValueError("cross-SDK Saga data must be a JSON object")
+    value = {key: item for key, item in value.items() if key not in {"version", "deadlines"}}
     effects = {
-        key: EffectState(**{**item, "updated_at": _parse_stamp(item["updated_at"])})
-        for key, item in value.get("effects", {}).items()
+        key: EffectState(
+            **{
+                **item,
+                "status": PENDING if item["status"] == "ENQUEUED" else item["status"],
+                "updated_at": _parse_stamp(item["updated_at"]),
+            }
+        )
+        for key, item in (value.get("effects") or {}).items()
     }
     compensation_value = value.get("compensation")
     compensation = (

@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      broker_revision:
+        required: true
+        type: string
   push:
     branches: [main]
   pull_request:
@@ -12,6 +17,10 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  # Compatibility baseline for ordinary SDK CI. Releases provide their own broker revision.
+  CURSUS_BROKER_BASELINE: '16237d30fd15d4248159a6916401410d7e0ed032'
 
 jobs:
   test:
@@ -47,29 +56,40 @@ jobs:
         run: uv run pytest tests/unit/ -v
 
   event-store-e2e:
-    name: Event sourcing Broker E2E
+    name: SDK broker integration
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Validate pinned broker revision
+        if: inputs.broker_revision != ''
+        env:
+          BROKER_REVISION: ${{ inputs.broker_revision }}
+        run: '[[ "$BROKER_REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install 3.12
+      - name: Build and install SDK distributions
+        run: |
+          uv build --python 3.12
+          uv venv --python 3.12 .sdk-integration
+          uv pip install --python .sdk-integration/bin/python dist/*.whl python-snappy lz4 pytest pytest-asyncio jsonschema
       - name: Checkout Cursus Broker
         uses: actions/checkout@v7
         with:
           repository: cursus-io/cursus
-          # TXN_APPEND_STREAM landed in Core main via PR #209.
-          ref: main
+          ref: ${{ inputs.broker_revision || env.CURSUS_BROKER_BASELINE }}
           path: cursus-broker
+      - name: Verify Wire command IDs against the broker
+        run: |
+          python3 cursus-broker/scripts/check-sdk-wire-registry.py python .
+          cmp cursus-broker/testdata/client-conformance/wire-v2.json tests/fixtures/wire-v2.json
       - name: Start Cursus Broker
         working-directory: cursus-broker/test/e2e
         run: docker compose up --build --detach --wait
-      - uses: astral-sh/setup-uv@v7
-      - run: uv python install 3.12
-      - run: uv sync --extra dev
-      - name: Verify EventStore and broker-native Saga transactions
+      - name: Run SDK integration tests from the installed wheel
         env:
           CURSUS_TEST_BROKER_ADDR: localhost:10000
-        run: >-
-          uv run pytest tests/integration/test_eventstore.py
-          tests/integration/test_broker_saga.py -v
+          CURSUS_CONTRACTS_DIR: ${{ github.workspace }}/cursus-broker/contracts
+        run: .sdk-integration/bin/python -I -m pytest tests/integration/ -v
       - name: Collect Broker logs
         if: always()
         working-directory: cursus-broker/test/e2e

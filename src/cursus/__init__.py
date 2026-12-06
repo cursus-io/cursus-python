@@ -1,6 +1,6 @@
 """Cursus Python SDK — client library for the Cursus message broker."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0.dev0"
 
 from cursus.admin import (
     AdminClient,

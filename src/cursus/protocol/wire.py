@@ -127,6 +127,11 @@ class Command(IntEnum):
     TXN_APPEND_STREAM = 54
     BROWSE_MESSAGES = 55
     READ_STREAM_HISTORY = 56
+    REASSIGN_PARTITION = 57
+    BOOTSTRAP_BEGIN = 58
+    BOOTSTRAP_CHUNK = 59
+    BOOTSTRAP_RELEASE = 60
+    TRUNCATE_INSTANCE = 61
 
 
 _COMMANDS = {command.name: command for command in Command if command is not Command.UNKNOWN}

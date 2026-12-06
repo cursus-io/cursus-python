@@ -48,6 +48,7 @@ class AsyncProducer:
         async with AsyncConnection(
             self._config.brokers[0],
             tls_cert_path=self._config.tls_cert_path,
+            tls_ca_path=self._config.tls_ca_path,
             tls_key_path=self._config.tls_key_path,
             compression_type=self._config.compression_type,
             principal=self._config.principal,
@@ -65,6 +66,7 @@ class AsyncProducer:
                 async with AsyncConnection(
                     addr,
                     tls_cert_path=self._config.tls_cert_path,
+                    tls_ca_path=self._config.tls_ca_path,
                     tls_key_path=self._config.tls_key_path,
                     compression_type=self._config.compression_type,
                     principal=self._config.principal,
@@ -115,6 +117,7 @@ class AsyncProducer:
                 conn = AsyncConnection(
                     addr,
                     tls_cert_path=self._config.tls_cert_path,
+                    tls_ca_path=self._config.tls_ca_path,
                     tls_key_path=self._config.tls_key_path,
                     compression_type=self._config.compression_type,
                     principal=self._config.principal,
@@ -150,114 +153,89 @@ class AsyncProducer:
     async def _partition_sender(self, part: int) -> None:
         linger_s = self._config.linger_ms / 1000.0
         conn: AsyncConnection | None = None
+        event = self._events[part]
+        try:
+            while not self._stop_event.is_set():
+                if not self._buffers[part]:
+                    try:
+                        if linger_s > 0:
+                            await asyncio.wait_for(event.wait(), timeout=linger_s)
+                        else:
+                            await event.wait()
+                    except asyncio.TimeoutError:
+                        pass
+                    event.clear()
+                if not self._buffers[part]:
+                    continue
 
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._events[part].wait(), timeout=linger_s)
-            except asyncio.TimeoutError:
-                pass
-            self._events[part].clear()
-
-            if not self._buffers[part]:
-                continue
-
-            n = min(len(self._buffers[part]), self._config.batch_size)
-            batch = self._buffers[part][:n]
-            self._buffers[part] = self._buffers[part][n:]
-            self._in_flight[part] += 1
-
-            if conn is None:
+                size = self._config.batch_size
+                batch, self._buffers[part] = self._buffers[part][:size], self._buffers[part][size:]
+                self._in_flight[part] += 1
                 try:
-                    conn = await self._connect_partition(part)
-                except Exception:
-                    conn = None
-                    self._buffers[part] = batch + self._buffers[part]
-                    self._in_flight[part] -= 1
-                    self._events[part].set()
-                    await asyncio.sleep(min(self._config.max_backoff_ms / 1000.0, 0.1))
-                    continue
-
-            try:
-                data = encode_batch(
-                    self._config.topic,
-                    part,
-                    self._config.acks.value,
-                    self._config.idempotent,
-                    batch,
-                )
-                resp_data = await self._exchange_batch(conn, part, data)
-                if resp_data is None:
-                    self._in_flight[part] -= 1
-                    continue
-                resp_text = resp_data.decode("utf-8", errors="replace")
-                if "NOT_LEADER LEADER_IS" in resp_text:
-                    parts = resp_text.split()
-                    for i, token in enumerate(parts):
-                        if token == "LEADER_IS" and i + 1 < len(parts):
-                            self._partition_leaders[part] = parts[i + 1]
+                    for attempt in range(self._config.max_retries + 1):
+                        if conn is None:
+                            try:
+                                conn = await self._connect_partition(part)
+                            except Exception:
+                                if attempt == self._config.max_retries:
+                                    raise
+                                await self._retry_backoff(attempt)
+                                continue
+                        try:
+                            await self._send_batch(conn, part, batch)
                             break
-                    await conn.close()
-                    conn = None
-                    if self._config.idempotent:
-                        self._buffers[part] = batch + self._buffers[part]
-                    self._in_flight[part] -= 1
-                    continue
-                try:
-                    ack = decode_ack(resp_data)
+                        except Exception as exc:
+                            await conn.close()
+                            conn = None
+                            if isinstance(exc, BrokerError) and exc.code.lower() == "not_leader":
+                                if leader := exc.fields.get("leader"):
+                                    self._partition_leaders[part] = leader
+                            if isinstance(exc, ProducerFencedError):
+                                raise
+                            if isinstance(exc, BrokerError):
+                                retry = exc.can_retry(idempotent=self._config.idempotent)
+                            else:
+                                retry = isinstance(exc, ProducerOutcomeUnknownError) and (
+                                    self._config.idempotent
+                                )
+                            if not retry or attempt == self._config.max_retries:
+                                raise
+                            await self._retry_backoff(attempt)
                 except Exception as exc:
-                    raise ProducerOutcomeUnknownError(part, "acknowledgement parsing", exc) from exc
-                if ack.status == "OK":
-                    self._unique_ack_count += len(batch)
+                    self._record_background_error(exc)
+                    return
+                finally:
                     self._in_flight[part] -= 1
-                elif ack.error and is_terminal_producer_error(ack.error):
-                    self._stop_event.set()
-                    raise ProducerFencedError(ack.error)
-                elif ack.error:
-                    raise BrokerError(
-                        ack.error_code,
-                        ack.error_class,
-                        ack.retryable,
-                        ack.error,
-                        ack.error_fields,
-                    )
-                else:
-                    error = ack.error or f"broker returned status={ack.status}"
-                    raise ConnectionError(f"broker rejected batch for partition {part}: {error}")
-            except ProducerFencedError as exc:
-                if conn is not None:
-                    await conn.close()
-                    conn = None
-                self._record_background_error(exc)
-                self._in_flight[part] -= 1
-                continue
-            except BrokerError as exc:
-                if conn is not None:
-                    await conn.close()
-                    conn = None
-                if exc.code.lower() == "not_leader" and exc.fields.get("leader"):
-                    self._partition_leaders[part] = exc.fields["leader"]
-                if exc.can_retry(idempotent=self._config.idempotent) and batch:
-                    self._buffers[part] = batch + self._buffers[part]
-                    self._events[part].set()
-                    await asyncio.sleep(min(self._config.max_backoff_ms / 1000.0, 0.1))
-                else:
-                    self._record_background_error(exc)
-                self._in_flight[part] -= 1
-            except Exception as exc:
-                if conn is not None:
-                    await conn.close()
-                    conn = None
-                if batch and self._config.idempotent:
-                    self._buffers[part] = batch + self._buffers[part]
-                else:
-                    self._record_background_error(exc)
-                self._in_flight[part] -= 1
-                if batch and self._config.idempotent:
-                    self._events[part].set()
-                    await asyncio.sleep(min(self._config.max_backoff_ms / 1000.0, 0.1))
+        finally:
+            if conn is not None:
+                await conn.close()
 
-        if conn is not None:
-            await conn.close()
+    async def _retry_backoff(self, attempt: int) -> None:
+        await asyncio.sleep(min(100 * 2 ** min(attempt, 16), self._config.max_backoff_ms) / 1000.0)
+
+    async def _send_batch(self, conn: AsyncConnection, part: int, batch: list[Message]) -> None:
+        data = encode_batch(
+            self._config.topic, part, self._config.acks.value, self._config.idempotent, batch
+        )
+        response = await self._exchange_batch(conn, part, data)
+        if response is None:
+            return
+        try:
+            ack = decode_ack(response)
+        except Exception as exc:
+            raise ProducerOutcomeUnknownError(part, "acknowledgement parsing", exc) from exc
+        if ack.status == "OK":
+            self._unique_ack_count += len(batch)
+            return
+        if ack.error and is_terminal_producer_error(ack.error):
+            raise ProducerFencedError(ack.error)
+        if ack.error:
+            raise BrokerError(
+                ack.error_code, ack.error_class, ack.retryable, ack.error, ack.error_fields
+            )
+        raise ProducerOutcomeUnknownError(
+            part, "acknowledgement parsing", ValueError(f"unexpected status {ack.status}")
+        )
 
     async def _exchange_batch(
         self, conn: AsyncConnection, partition: int, data: bytes
@@ -292,6 +270,7 @@ class AsyncProducer:
         timeout_s = self._config.flush_timeout_ms / 1000.0
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
+            self._raise_background_error()
             if all(len(buf) == 0 for buf in self._buffers) and all(
                 count == 0 for count in self._in_flight
             ):
@@ -302,18 +281,22 @@ class AsyncProducer:
         raise TimeoutError("producer flush timed out with buffered or in-flight messages")
 
     async def close(self) -> None:
+        await self._close(drain=True)
+
+    async def _close(self, *, drain: bool) -> None:
         if self._closed:
             return
         self._closed = True
-        self._stop_event.set()
-        for event in self._events:
-            event.set()
-        for task in self._tasks:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        try:
+            if drain and self._tasks:
+                await self.flush()
+        finally:
+            self._stop_event.set()
+            for event in self._events:
+                event.set()
+            for task in self._tasks:
+                task.cancel()
+            await asyncio.gather(*self._tasks, return_exceptions=True)
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -325,4 +308,4 @@ class AsyncProducer:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        await self.close()
+        await self._close(drain=exc_type is None)
