@@ -43,6 +43,17 @@ class EventStore:
         self._auth_token = auth_token
         self._conn: SyncConnection | None = None
         self._request_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
+        self._batch_producer = TransactionalProducer(
+            f"stream-batch-{uuid4()}",
+            self._addrs,
+            principal=principal,
+            auth_token=auth_token,
+            tls_cert_path=tls_cert_path,
+            tls_ca_path=tls_ca_path,
+            tls_key_path=tls_key_path,
+            compression_type=compression_type,
+        )
 
     def _get_conn(self) -> SyncConnection:
         if self._conn is not None:
@@ -181,16 +192,7 @@ class EventStore:
             raise ValueError("stream version out of range")
         if not events:
             return
-        with TransactionalProducer(
-            f"stream-batch-{uuid4()}",
-            self._addrs,
-            principal=self._principal,
-            auth_token=self._auth_token,
-            tls_cert_path=self._tls_cert_path,
-            tls_ca_path=self._tls_ca_path,
-            tls_key_path=self._tls_key_path,
-            compression_type=self._compression_type,
-        ) as producer:
+        with self._batch_lock, self._batch_producer as producer:
             for version, event in enumerate(events, current_version + 1):
                 producer.append_stream(
                     self._topic,
