@@ -1,7 +1,12 @@
 import pytest
 
 from cursus.broker_client import BrokerCommandClient
-from cursus.errors import AuthorizationDeniedError, ConnectionError, ProducerFencedError
+from cursus.errors import (
+    AuthorizationDeniedError,
+    ConnectionError,
+    CursusError,
+    ProducerFencedError,
+)
 from cursus.offsets import OffsetClient
 from cursus.transaction import TransactionalProducer
 
@@ -199,3 +204,49 @@ def test_transaction_fencing_and_authorization_errors_are_typed():
     offsets._client = client
     with pytest.raises(AuthorizationDeniedError):
         offsets.list_offsets("orders")
+
+
+@pytest.mark.parametrize(
+    ("lost_request", "replayed_decision"),
+    [
+        ("BEGIN_TXN", "abort"),
+        ("END_TXN", "commit"),
+    ],
+)
+def test_reuse_resolves_pending_decision_before_reinitialization(
+    monkeypatch, lost_request, replayed_decision
+):
+    producer = TransactionalProducer("tx-1", ["bootstrap:9000"])
+    commands = []
+    lost = False
+    epoch = 0
+
+    def send(command):
+        nonlocal lost, epoch
+        commands.append(command)
+        if not lost and command.startswith(lost_request):
+            lost = True
+            raise ConnectionError("acknowledgement lost")
+        if command.startswith("INIT_PRODUCER_ID"):
+            epoch += 1
+            return f"OK transactional_id=tx-1 producerId=p1 epoch={epoch}"
+        return "OK"
+
+    monkeypatch.setattr(producer, "_send", send)
+    with pytest.raises(ConnectionError, match="acknowledgement lost"):
+        producer.begin_transaction()
+        producer.commit_transaction()
+    with pytest.raises(CursusError, match="unresolved"):
+        producer.init_producer_id()
+    if replayed_decision == "commit":
+        with pytest.raises(CursusError, match="unresolved"):
+            producer.abort_transaction()
+
+    producer.begin_transaction()
+    init = "INIT_PRODUCER_ID transactional_id=tx-1"
+    begin = "BEGIN_TXN transactional_id=tx-1 producerId=p1 epoch="
+    end = f"END_TXN transactional_id=tx-1 producerId=p1 epoch=1 result={replayed_decision}"
+    expected = [init, begin + "1", end]
+    if replayed_decision == "commit":
+        expected.append(end)
+    assert commands == [*expected, init, begin + "2"]

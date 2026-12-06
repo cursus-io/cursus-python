@@ -3,7 +3,7 @@ import logging
 from typing_extensions import Self
 
 from cursus.broker_client import BrokerCommandClient, TransactionContext
-from cursus.errors import ConnectionError, CursusError, ProducerFencedError
+from cursus.errors import BrokerError, ConnectionError, CursusError, ProducerFencedError
 from cursus.protocol.command import CommandBuilder
 from cursus.protocol.decoder import (
     decode_producer_session,
@@ -41,6 +41,7 @@ class TransactionalProducer:
         self.producer_id = ""
         self.epoch = 0
         self._needs_reinitialization = False
+        self._pending_commit_decision: bool | None = None
         # The broker fences idempotent sequences per topic-partition. A
         # broker-native Saga writes state, commands, and history to separate
         # topics, so a global counter would make a later topic start at 2.
@@ -83,6 +84,7 @@ class TransactionalProducer:
 
     def init_producer_id(self) -> ProducerSession:
         """Initialize or refresh the broker-owned producer ID and epoch."""
+        self._require_no_pending_decision()
         resp = self._send(CommandBuilder.init_producer_id(self.transactional_id))
         session = decode_producer_session(resp)
         self.producer_id = session.producer_id
@@ -92,15 +94,27 @@ class TransactionalProducer:
         return session
 
     def begin_transaction(self) -> None:
-        """Start a transaction, initializing producer identity if needed."""
+        """Finish a pending decision on its original epoch before starting a transaction."""
+        if self._pending_commit_decision is not None:
+            try:
+                self._end_transaction(commit=self._pending_commit_decision)
+            except BrokerError:
+                if self._pending_commit_decision is not None:
+                    raise
         if self._needs_reinitialization:
             self.init_producer_id()
         else:
             self._ensure_session()
-        resp = self._send(
-            CommandBuilder.begin_txn(self.transactional_id, self.producer_id, self.epoch)
-        )
-        require_ok(resp, operation="begin transaction")
+        try:
+            resp = self._send(
+                CommandBuilder.begin_txn(self.transactional_id, self.producer_id, self.epoch)
+            )
+            require_ok(resp, operation="begin transaction")
+        except CursusError as exc:
+            if not isinstance(exc, BrokerError) or exc.retryable:
+                # No records were staged by an unacknowledged begin.
+                self._pending_commit_decision = False
+            raise
 
     def publish(
         self,
@@ -176,6 +190,7 @@ class TransactionalProducer:
         offsets: dict[int, int],
     ) -> None:
         """Stage consumer offsets using nextOffset values sorted by partition."""
+        self._require_no_pending_decision()
         self._ensure_session()
         if not offsets:
             raise ValueError("offsets must not be empty")
@@ -206,19 +221,36 @@ class TransactionalProducer:
         return decode_transaction_status(resp)
 
     def _end_transaction(self, *, commit: bool) -> None:
+        if self._pending_commit_decision is not None and self._pending_commit_decision != commit:
+            raise CursusError("cannot change an unresolved transaction decision")
         self._ensure_session()
         cmd = CommandBuilder.end_txn(
             self.transactional_id, self.producer_id, self.epoch, commit=commit
         )
-        resp = self._send(cmd)
-        require_ok(resp, operation="end transaction")
+        self._pending_commit_decision = commit
+        try:
+            resp = self._send(cmd)
+            require_ok(resp, operation="end transaction")
+        except BrokerError as exc:
+            if commit and exc.code.lower() == "transaction_aborted":
+                self._finish_known_decision()
+            raise
+        self._finish_known_decision()
+
+    def _finish_known_decision(self) -> None:
+        self._pending_commit_decision = None
         self._needs_reinitialization = True
+
+    def _require_no_pending_decision(self) -> None:
+        if self._pending_commit_decision is not None:
+            raise CursusError("transaction decision is unresolved")
 
     def _ensure_session(self) -> None:
         if not self.producer_id:
             self.init_producer_id()
 
     def _next_sequence(self, topic: str) -> int:
+        self._require_no_pending_decision()
         sequence = self._seq_num_by_topic.get(topic, 0) + 1
         self._seq_num_by_topic[topic] = sequence
         return sequence
