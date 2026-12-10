@@ -19,7 +19,7 @@ permissions:
 
 env:
   # Compatibility baseline for ordinary SDK CI. Releases provide their own broker revision.
-  CURSUS_BROKER_BASELINE: '16237d30fd15d4248159a6916401410d7e0ed032'
+  CURSUS_BROKER_BASELINE: '94ac09c11724e26071c48afc2c7bed1d711da56e'
 
 jobs:
   test:

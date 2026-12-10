@@ -132,6 +132,8 @@ class Command(IntEnum):
     BOOTSTRAP_CHUNK = 59
     BOOTSTRAP_RELEASE = 60
     TRUNCATE_INSTANCE = 61
+    REPLICATE_COMMIT_EVIDENCE = 62
+    PARTITION_LOCAL_READMIT = 63
 
 
 _COMMANDS = {command.name: command for command in Command if command is not Command.UNKNOWN}
